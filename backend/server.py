@@ -89,6 +89,8 @@ bearer_scheme = HTTPBearer()
 @api_router.post("/auth/register", response_model=TokenResponse)
 async def register(user_data: UserCreate, database: Any = Depends(get_db)):
     """Register new user"""
+    from services.email_service import email_service
+    
     # Check if user exists
     existing = await database.users.find_one({"email": user_data.email})
     if existing:
@@ -111,6 +113,12 @@ async def register(user_data: UserCreate, database: Any = Depends(get_db)):
     doc['updated_at'] = doc['updated_at'].isoformat()
     
     await database.users.insert_one(doc)
+    
+    # Send welcome email (async, don't wait)
+    try:
+        await email_service.send_welcome_email(user.email, user.email.split('@')[0])
+    except Exception as e:
+        logger.warning(f"Welcome email failed: {e}")
     
     # Create tokens
     access_token = create_access_token({"sub": user.id, "email": user.email})
