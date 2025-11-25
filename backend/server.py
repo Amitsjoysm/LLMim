@@ -30,6 +30,10 @@ from auth import (
 from ai_engine import ai_engine
 from services.product_service import ProductService
 from services.store_service import StoreService
+from services.file_service import file_service
+from services.payment_service import PaymentService
+from middleware.error_handler import setup_error_handlers
+from middleware.rate_limiter import rate_limiter
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
@@ -569,6 +573,223 @@ async def get_analytics(
         "total_orders": total_orders,
         "total_ai_credits_used": total_ai_usage
     }
+
+# ============================================================================
+# FILE UPLOAD ROUTES
+# ============================================================================
+
+@api_router.post("/upload/image")
+async def upload_image(
+    file: UploadFile = File(...),
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Upload image file"""
+    current_user = await get_current_user(credentials, db)
+    
+    # Validate file type
+    if not file_service.validate_file_type(file.content_type, ["image/"]):
+        raise HTTPException(status_code=400, detail="Invalid file type. Only images allowed.")
+    
+    # Read file to validate size
+    content = await file.read()
+    if not file_service.validate_file_size(len(content), max_size_mb=10):
+        raise HTTPException(status_code=400, detail="File too large. Max size: 10MB")
+    
+    # Reset file pointer
+    await file.seek(0)
+    
+    try:
+        # Save file
+        file_info = await file_service.save_file(file, current_user.id)
+        
+        # Process image with Vision API
+        image_data = await file_service.process_image(file_info['file_path'])
+        
+        return {
+            **file_info,
+            "analysis": image_data
+        }
+    
+    except Exception as e:
+        logger.error(f"Image upload failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/upload/pdf")
+async def upload_pdf(
+    file: UploadFile = File(...),
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Upload PDF file"""
+    current_user = await get_current_user(credentials, db)
+    
+    # Validate file type
+    if not file_service.validate_file_type(file.content_type, ["application/pdf"]):
+        raise HTTPException(status_code=400, detail="Invalid file type. Only PDF allowed.")
+    
+    # Validate file size
+    content = await file.read()
+    if not file_service.validate_file_size(len(content), max_size_mb=20):
+        raise HTTPException(status_code=400, detail="File too large. Max size: 20MB")
+    
+    await file.seek(0)
+    
+    try:
+        # Save file
+        file_info = await file_service.save_file(file, current_user.id)
+        
+        # Extract text from PDF
+        pdf_data = await file_service.process_pdf(file_info['file_path'])
+        
+        return {
+            **file_info,
+            "extracted": pdf_data
+        }
+    
+    except Exception as e:
+        logger.error(f"PDF upload failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ============================================================================
+# PAYMENT ROUTES
+# ============================================================================
+
+@api_router.post("/payments/create-checkout")
+async def create_checkout(
+    provider: str = Form(...),
+    product_id: str = Form(...),
+    success_url: str = Form(...),
+    cancel_url: str = Form(""),
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Create payment checkout session"""
+    current_user = await get_current_user(credentials, db)
+    payment_service = PaymentService(database)
+    
+    # Get product
+    product_service = ProductService(database)
+    product = await product_service.get_product(product_id, current_user.id)
+    
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    metadata = {
+        "product_name": product.title,
+        "product_description": product.short_description or product.description[:100],
+        "product_image": product.images[0] if product.images else None
+    }
+    
+    try:
+        if provider.lower() == "stripe":
+            result = await payment_service.create_stripe_checkout(
+                user_id=current_user.id,
+                product_id=product_id,
+                amount=product.price,
+                currency=product.currency,
+                success_url=success_url,
+                cancel_url=cancel_url or success_url,
+                metadata=metadata
+            )
+        elif provider.lower() == "razorpay":
+            result = await payment_service.create_razorpay_order(
+                user_id=current_user.id,
+                product_id=product_id,
+                amount=product.price,
+                currency=product.currency,
+                metadata=metadata
+            )
+        else:
+            raise HTTPException(status_code=400, detail="Invalid payment provider")
+        
+        return result
+    
+    except Exception as e:
+        logger.error(f"Payment checkout creation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/payments/webhook/stripe")
+async def stripe_webhook(
+    request: Request,
+    database: Any = Depends(get_db)
+):
+    """Handle Stripe webhooks"""
+    payload = await request.body()
+    signature = request.headers.get("stripe-signature", "")
+    
+    payment_service = PaymentService(database)
+    
+    try:
+        result = await payment_service.handle_stripe_webhook(payload, signature)
+        return result
+    except Exception as e:
+        logger.error(f"Stripe webhook failed: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+@api_router.post("/payments/webhook/razorpay")
+async def razorpay_webhook(
+    request: Request,
+    database: Any = Depends(get_db)
+):
+    """Handle Razorpay webhooks"""
+    payload = await request.json()
+    signature = request.headers.get("x-razorpay-signature", "")
+    
+    payment_service = PaymentService(database)
+    
+    try:
+        result = await payment_service.handle_razorpay_webhook(payload, signature)
+        return result
+    except Exception as e:
+        logger.error(f"Razorpay webhook failed: {e}")
+        raise HTTPException(status_code=400, detail=str(e))
+
+@api_router.post("/subscriptions/subscribe")
+async def subscribe_to_plan(
+    plan_id: str,
+    success_url: str,
+    cancel_url: str = "",
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Subscribe to a plan"""
+    current_user = await get_current_user(credentials, db)
+    
+    # Get plan
+    plan = await database.subscription_plans.find_one({"id": plan_id}, {"_id": 0})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    
+    payment_service = PaymentService(database)
+    
+    try:
+        # For now, use Stripe for subscriptions
+        # In production, allow choice
+        price_id = plan.get("stripe_price_id")
+        if not price_id:
+            raise HTTPException(status_code=400, detail="Plan not configured for Stripe")
+        
+        result = await payment_service.create_stripe_subscription(
+            user_id=current_user.id,
+            customer_email=current_user.email,
+            price_id=price_id,
+            success_url=success_url,
+            cancel_url=cancel_url or success_url
+        )
+        
+        return result
+    
+    except Exception as e:
+        logger.error(f"Subscription creation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.get("/rate-limit-info")
+async def get_rate_limit_info(credentials=Depends(bearer_scheme)):
+    """Get rate limit information for current user"""
+    current_user = await get_current_user(credentials, db)
+    info = await rate_limiter.get_rate_limit_info(current_user.id, current_user.subscription_tier)
+    return info
 
 # ============================================================================
 # PUBLIC API
