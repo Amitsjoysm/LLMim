@@ -34,6 +34,14 @@ from services.file_service import file_service
 from services.payment_service import PaymentService
 from middleware.error_handler import setup_error_handlers
 from middleware.rate_limiter import rate_limiter
+from middleware.production import (
+    RequestIDMiddleware, 
+    StructuredLoggingMiddleware, 
+    SecurityHeadersMiddleware,
+    MetricsMiddleware
+)
+from monitoring import monitoring_router
+from audit_logger import AuditLogger
 
 # MongoDB connection
 mongo_url = os.environ['MONGO_URL']
@@ -53,9 +61,21 @@ api_router = APIRouter(prefix="/api")
 # Setup error handlers
 setup_error_handlers(app)
 
+# Add production middleware
+app.add_middleware(SecurityHeadersMiddleware)
+app.add_middleware(MetricsMiddleware)
+app.add_middleware(StructuredLoggingMiddleware)
+app.add_middleware(RequestIDMiddleware)
+
 # Configure logging
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
 logger = logging.getLogger(__name__)
+
+# Initialize audit logger
+audit_logger = AuditLogger(db)
 
 # Dependency to get database
 async def get_db():
