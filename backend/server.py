@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, File, UploadFile, Form, Header
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, File, UploadFile, Form, Header, Request
 from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
 from dotenv import load_dotenv
@@ -41,8 +41,17 @@ client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
 # Create FastAPI app
-app = FastAPI(title="AI Commerce SaaS Platform", version="1.0.0")
+app = FastAPI(
+    title="AI Commerce SaaS Platform", 
+    version="1.0.0",
+    description="Production-ready AI Commerce Optimization & Micro-Store Builder SaaS",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc"
+)
 api_router = APIRouter(prefix="/api")
+
+# Setup error handlers
+setup_error_handlers(app)
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
