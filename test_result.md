@@ -527,11 +527,22 @@ metadata:
 
 test_plan:
   current_focus:
-    - "Verify backend health and basic endpoints"
-    - "Test authentication flow"
-    - "Test product creation with different input modes"
+    - "Test authentication flow with email notifications"
+    - "Test all 6 product input modes (URL, Image, PDF, Manual, Idea, Social)"
+    - "Test file upload endpoints (images, PDFs)"
+    - "Test Google Cloud Vision integration"
+    - "Test payment integration (placeholder keys - structure only)"
+    - "Test subscription management (cancel, upgrade)"
+    - "Test COD workflow"
+    - "Test digital product delivery"
+    - "Test bulk product import"
+    - "Test multi-currency conversion"
+    - "Test embed widget generator"
+    - "Test public API with API key auth"
+    - "Test rate limiting"
+    - "Test admin endpoints"
   stuck_tasks: []
-  test_all: false
+  test_all: true
   test_priority: "high_first"
 
 agent_communication:
