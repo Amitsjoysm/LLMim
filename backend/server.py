@@ -838,6 +838,71 @@ async def get_chatgpt_feed(user_id: str, database: Any = Depends(get_db)):
     )
 
 # ============================================================================
+# ORDERS
+# ============================================================================
+
+@api_router.get("/orders", response_model=dict)
+async def get_orders(
+    user: User = Depends(get_user_dep()),
+    database: Any = Depends(get_db)
+):
+    """Get user's orders"""
+    query = {"user_id": user.id}
+    
+    # If admin, show all orders
+    if user.role in ["admin", "superadmin"]:
+        query = {}
+    
+    orders = await database.orders.find(query).sort("created_at", -1).to_list(1000)
+    return {"orders": orders}
+
+# ============================================================================
+# API KEY MANAGEMENT
+# ============================================================================
+
+@api_router.post("/auth/regenerate-api-key")
+async def regenerate_api_key(
+    user: User = Depends(get_user_dep()),
+    database: Any = Depends(get_db)
+):
+    """Regenerate user's API key"""
+    new_api_key = generate_api_key()
+    
+    await database.users.update_one(
+        {"id": user.id},
+        {"$set": {"api_key": new_api_key, "updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    
+    updated_user = await database.users.find_one({"id": user.id})
+    return {"user": updated_user, "api_key": new_api_key}
+
+# ============================================================================
+# STORE VIEW TRACKING
+# ============================================================================
+
+@api_router.post("/stores/{slug}/view")
+async def track_store_view(slug: str, database: Any = Depends(get_db)):
+    """Track store view (public endpoint)"""
+    await database.micro_stores.update_one(
+        {"slug": slug},
+        {"$inc": {"views": 1}}
+    )
+    return {"status": "tracked"}
+
+# ============================================================================
+# ADMIN PLANS LIST
+# ============================================================================
+
+@api_router.get("/admin/plans", response_model=List[SubscriptionPlan])
+async def get_admin_plans(
+    user: User = Depends(get_admin_dep()),
+    database: Any = Depends(get_db)
+):
+    """Get all subscription plans (admin only)"""
+    plans = await database.subscription_plans.find({}).to_list(100)
+    return {"plans": plans}
+
+# ============================================================================
 # HEALTH CHECK
 # ============================================================================
 
