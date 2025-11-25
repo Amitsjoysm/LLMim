@@ -11,6 +11,12 @@ import Register from "./pages/Register";
 import Dashboard from "./pages/Dashboard";
 import Products from "./pages/Products";
 import ProductWizard from "./pages/ProductWizard";
+import Stores from "./pages/Stores";
+import PublicStore from "./pages/PublicStore";
+import Pricing from "./pages/Pricing";
+import Settings from "./pages/Settings";
+import Orders from "./pages/Orders";
+import AdminDashboard from "./pages/AdminDashboard";
 import { ProtectedRoute } from "./components/ProtectedRoute";
 
 function App() {
