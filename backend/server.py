@@ -1,0 +1,687 @@
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, File, UploadFile, Form, Header
+from fastapi.middleware.cors import CORSMiddleware
+from motor.motor_asyncio import AsyncIOMotorClient
+from dotenv import load_dotenv
+from pathlib import Path
+import os
+import logging
+from datetime import datetime, timezone
+from typing import List, Optional, Dict, Any
+import json
+
+# Load environment
+ROOT_DIR = Path(__file__).parent
+load_dotenv(ROOT_DIR / '.env')
+
+# Import models and services
+from models import (
+    User, UserCreate, UserLogin, TokenResponse,
+    Product, ProductCreate,
+    MicroStore, MicroStoreCreate,
+    SubscriptionPlan, SubscriptionPlanCreate,
+    PaymentSettings, PaymentSettingsUpdate,
+    UsageStats, ChatGPTFeed, ChatGPTProduct
+)
+from auth import (
+    hash_password, verify_password, create_access_token, create_refresh_token,
+    get_current_user, get_current_admin, get_current_superadmin, verify_api_key,
+    generate_api_key
+)
+from ai_engine import ai_engine
+from services.product_service import ProductService
+from services.store_service import StoreService
+
+# MongoDB connection
+mongo_url = os.environ['MONGO_URL']
+client = AsyncIOMotorClient(mongo_url)
+db = client[os.environ['DB_NAME']]
+
+# Create FastAPI app
+app = FastAPI(title="AI Commerce SaaS Platform", version="1.0.0")
+api_router = APIRouter(prefix="/api")
+
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Dependency to get database
+async def get_db():
+    return db
+
+# Helper to wrap auth dependencies
+def get_user_dep():
+    async def wrapper(credentials=Depends(HTTPBearer())):
+        return await get_current_user(credentials, db)
+    return wrapper
+
+def get_admin_dep():
+    async def wrapper(credentials=Depends(HTTPBearer())):
+        user = await get_current_user(credentials, db)
+        return await get_current_admin(user)
+    return wrapper
+
+def get_superadmin_dep():
+    async def wrapper(credentials=Depends(HTTPBearer())):
+        user = await get_current_user(credentials, db)
+        return await get_current_superadmin(user)
+    return wrapper
+
+from fastapi.security import HTTPBearer
+bearer_scheme = HTTPBearer()
+
+# ============================================================================
+# AUTHENTICATION ROUTES
+# ============================================================================
+
+@api_router.post("/auth/register", response_model=TokenResponse)
+async def register(user_data: UserCreate, database: Any = Depends(get_db)):
+    """Register new user"""
+    # Check if user exists
+    existing = await database.users.find_one({"email": user_data.email})
+    if existing:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Create user
+    user = User(
+        email=user_data.email,
+        role=user_data.role,
+        api_key=generate_api_key()
+    )
+    
+    # Hash password
+    password_hash = hash_password(user_data.password)
+    
+    # Save to database
+    doc = user.model_dump()
+    doc['password_hash'] = password_hash
+    doc['created_at'] = doc['created_at'].isoformat()
+    doc['updated_at'] = doc['updated_at'].isoformat()
+    
+    await database.users.insert_one(doc)
+    
+    # Create tokens
+    access_token = create_access_token({"sub": user.id, "email": user.email})
+    refresh_token = create_refresh_token({"sub": user.id})
+    
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        user=user
+    )
+
+@api_router.post("/auth/login", response_model=TokenResponse)
+async def login(credentials: UserLogin, database: Any = Depends(get_db)):
+    """Login user"""
+    # Find user
+    user_doc = await database.users.find_one({"email": credentials.email})
+    if not user_doc:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    # Verify password
+    if not verify_password(credentials.password, user_doc['password_hash']):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    
+    # Remove sensitive data
+    user_doc.pop('password_hash')
+    user_doc.pop('_id')
+    
+    if isinstance(user_doc.get('created_at'), str):
+        user_doc['created_at'] = datetime.fromisoformat(user_doc['created_at'])
+    if isinstance(user_doc.get('updated_at'), str):
+        user_doc['updated_at'] = datetime.fromisoformat(user_doc['updated_at'])
+    
+    user = User(**user_doc)
+    
+    # Create tokens
+    access_token = create_access_token({"sub": user.id, "email": user.email})
+    refresh_token = create_refresh_token({"sub": user.id})
+    
+    return TokenResponse(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        user=user
+    )
+
+@api_router.get("/auth/me", response_model=User)
+async def get_me(credentials=Depends(bearer_scheme)):
+    """Get current user"""
+    user = await get_current_user(credentials, db)
+    return user
+
+# ============================================================================
+# PRODUCT ROUTES
+# ============================================================================
+
+@api_router.post("/products/create", response_model=Product)
+async def create_product(
+    product_data: ProductCreate,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Create product with AI processing"""
+    current_user = await get_current_user(credentials, db)
+    
+    # Check product limit
+    if current_user.product_count >= current_user.product_limit:
+        raise HTTPException(status_code=403, detail=f"Product limit reached ({current_user.product_limit})")
+    
+    service = ProductService(database)
+    
+    try:
+        product = await service.create_product(current_user.id, product_data)
+        
+        # Track AI usage
+        await database.users.update_one(
+            {"id": current_user.id},
+            {"$inc": {"ai_credits_used": 1}}
+        )
+        
+        return product
+    except Exception as e:
+        logger.error(f"Product creation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.get("/products/list", response_model=List[Product])
+async def list_products(
+    skip: int = 0,
+    limit: int = 50,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """List user products"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    return await service.get_user_products(current_user.id, skip, limit)
+
+@api_router.get("/products/{product_id}", response_model=Product)
+async def get_product(
+    product_id: str,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Get product by ID"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    product = await service.get_product(product_id, current_user.id)
+    
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    return product
+
+@api_router.put("/products/{product_id}", response_model=dict)
+async def update_product(
+    product_id: str,
+    updates: Dict[str, Any],
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Update product"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    success = await service.update_product(product_id, current_user.id, updates)
+    
+    if not success:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    return {"message": "Product updated successfully"}
+
+@api_router.delete("/products/{product_id}", response_model=dict)
+async def delete_product(
+    product_id: str,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Delete product"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    success = await service.delete_product(product_id, current_user.id)
+    
+    if not success:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    return {"message": "Product deleted successfully"}
+
+@api_router.post("/products/{product_id}/optimize", response_model=Product)
+async def optimize_product(
+    product_id: str,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """AI optimize product"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    
+    try:
+        product = await service.optimize_product(product_id, current_user.id)
+        
+        # Track AI usage
+        await database.users.update_one(
+            {"id": current_user.id},
+            {"$inc": {"ai_credits_used": 2}}
+        )
+        
+        return product
+    except Exception as e:
+        logger.error(f"Optimization failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ============================================================================
+# MICRO STORE ROUTES
+# ============================================================================
+
+@api_router.post("/stores/create", response_model=MicroStore)
+async def create_store(
+    store_data: MicroStoreCreate,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Create micro store"""
+    current_user = await get_current_user(credentials, db)
+    service = StoreService(database)
+    
+    try:
+        store = await service.create_store(current_user.id, store_data)
+        return store
+    except Exception as e:
+        logger.error(f"Store creation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.get("/stores/list", response_model=List[MicroStore])
+async def list_stores(
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """List user stores"""
+    current_user = await get_current_user(credentials, db)
+    service = StoreService(database)
+    return await service.get_user_stores(current_user.id)
+
+@api_router.get("/stores/{slug}", response_model=dict)
+async def get_store_public(slug: str, database: Any = Depends(get_db)):
+    """Get store by slug (public)"""
+    service = StoreService(database)
+    store = await service.get_store_by_slug(slug)
+    
+    if not store:
+        raise HTTPException(status_code=404, detail="Store not found")
+    
+    # Get product
+    product_service = ProductService(database)
+    product = await product_service.get_product(store.product_id)
+    
+    return {
+        "store": store,
+        "product": product
+    }
+
+@api_router.delete("/stores/{store_id}", response_model=dict)
+async def delete_store(
+    store_id: str,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Delete store"""
+    current_user = await get_current_user(credentials, db)
+    service = StoreService(database)
+    success = await service.delete_store(store_id, current_user.id)
+    
+    if not success:
+        raise HTTPException(status_code=404, detail="Store not found")
+    
+    return {"message": "Store deleted successfully"}
+
+# ============================================================================
+# AI GENERATION ROUTES
+# ============================================================================
+
+@api_router.post("/ai/generate-chatgpt-feed")
+async def generate_chatgpt_feed(
+    product_id: str,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Generate ChatGPT commerce feed for product"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    product = await service.get_product(product_id, current_user.id)
+    
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    ai_response = await ai_engine.generate_chatgpt_feed(product.model_dump())
+    
+    if not ai_response.success:
+        raise HTTPException(status_code=500, detail=ai_response.error)
+    
+    return ai_response.data
+
+@api_router.post("/ai/translate")
+async def translate_product(
+    product_id: str,
+    target_language: str,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Translate product to target language"""
+    current_user = await get_current_user(credentials, db)
+    service = ProductService(database)
+    product = await service.get_product(product_id, current_user.id)
+    
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    ai_response = await ai_engine.translate_product(
+        product.title,
+        product.description,
+        target_language
+    )
+    
+    if not ai_response.success:
+        raise HTTPException(status_code=500, detail=ai_response.error)
+    
+    # Update product with translation
+    lang_code = target_language[:2].lower()
+    await service.update_product(
+        product_id,
+        current_user.id,
+        {f"multi_language.{lang_code}": ai_response.data}
+    )
+    
+    return ai_response.data
+
+# ============================================================================
+# SUBSCRIPTION ROUTES
+# ============================================================================
+
+@api_router.get("/subscriptions/plans", response_model=List[SubscriptionPlan])
+async def list_plans(database: Any = Depends(get_db)):
+    """List all active subscription plans"""
+    plans = await database.subscription_plans.find(
+        {"active": True},
+        {"_id": 0}
+    ).to_list(100)
+    
+    for p in plans:
+        if isinstance(p.get('created_at'), str):
+            p['created_at'] = datetime.fromisoformat(p['created_at'])
+    
+    return [SubscriptionPlan(**p) for p in plans]
+
+@api_router.get("/subscriptions/usage", response_model=UsageStats)
+async def get_usage(credentials=Depends(bearer_scheme)):
+    """Get current usage stats"""
+    current_user = await get_current_user(credentials, db)
+    return UsageStats(
+        ai_credits_used=current_user.ai_credits_used,
+        ai_credits_limit=current_user.ai_credits_limit,
+        product_count=current_user.product_count,
+        product_limit=current_user.product_limit,
+        micro_store_count=current_user.micro_store_count,
+        api_calls_today=0
+    )
+
+# ============================================================================
+# ADMIN ROUTES
+# ============================================================================
+
+@api_router.get("/admin/users", response_model=List[User])
+async def list_users(
+    skip: int = 0,
+    limit: int = 100,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """List all users (admin only)"""
+    current_user = await get_current_user(credentials, db)
+    if current_user.role not in ["admin", "superadmin"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    
+    users = await database.users.find(
+        {},
+        {"_id": 0, "password_hash": 0}
+    ).skip(skip).limit(limit).to_list(limit)
+    
+    for u in users:
+        if isinstance(u.get('created_at'), str):
+            u['created_at'] = datetime.fromisoformat(u['created_at'])
+        if isinstance(u.get('updated_at'), str):
+            u['updated_at'] = datetime.fromisoformat(u['updated_at'])
+    
+    return [User(**u) for u in users]
+
+@api_router.post("/admin/users/{user_id}/credits")
+async def grant_credits(
+    user_id: str,
+    credits: int,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Grant AI credits to user"""
+    current_user = await get_current_user(credentials, db)
+    if current_user.role not in ["admin", "superadmin"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    
+    result = await database.users.update_one(
+        {"id": user_id},
+        {"$inc": {"ai_credits_limit": credits}}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return {"message": f"Granted {credits} credits to user"}
+
+@api_router.post("/admin/plans", response_model=SubscriptionPlan)
+async def create_plan(
+    plan_data: SubscriptionPlanCreate,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Create subscription plan"""
+    current_user = await get_current_user(credentials, db)
+    if current_user.role not in ["admin", "superadmin"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    
+    plan = SubscriptionPlan(**plan_data.model_dump())
+    
+    doc = plan.model_dump()
+    doc['created_at'] = doc['created_at'].isoformat()
+    
+    await database.subscription_plans.insert_one(doc)
+    
+    return plan
+
+@api_router.put("/admin/plans/{plan_id}")
+async def update_plan(
+    plan_id: str,
+    updates: Dict[str, Any],
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Update subscription plan"""
+    current_user = await get_current_user(credentials, db)
+    if current_user.role not in ["admin", "superadmin"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    
+    result = await database.subscription_plans.update_one(
+        {"id": plan_id},
+        {"$set": updates}
+    )
+    
+    if result.modified_count == 0:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    
+    return {"message": "Plan updated successfully"}
+
+@api_router.put("/admin/payment-settings")
+async def update_payment_settings(
+    settings: PaymentSettingsUpdate,
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Update payment settings (superadmin only)"""
+    current_user = await get_current_user(credentials, db)
+    if current_user.role != "superadmin":
+        raise HTTPException(status_code=403, detail="Superadmin access required")
+    
+    settings_doc = settings.model_dump(exclude_none=True)
+    settings_doc['updated_by'] = current_user.id
+    settings_doc['updated_at'] = datetime.now(timezone.utc).isoformat()
+    
+    await database.payment_settings.update_one(
+        {},
+        {"$set": settings_doc},
+        upsert=True
+    )
+    
+    return {"message": "Payment settings updated successfully"}
+
+@api_router.get("/admin/analytics")
+async def get_analytics(
+    credentials=Depends(bearer_scheme),
+    database: Any = Depends(get_db)
+):
+    """Get platform analytics"""
+    current_user = await get_current_user(credentials, db)
+    if current_user.role not in ["admin", "superadmin"]:
+        raise HTTPException(status_code=403, detail="Admin access required")
+    
+    total_users = await database.users.count_documents({})
+    total_products = await database.products.count_documents({})
+    total_stores = await database.micro_stores.count_documents({})
+    total_orders = await database.orders.count_documents({})
+    
+    # AI usage
+    pipeline = [
+        {"$group": {
+            "_id": None,
+            "total_ai_credits_used": {"$sum": "$ai_credits_used"}
+        }}
+    ]
+    ai_usage = await database.users.aggregate(pipeline).to_list(1)
+    total_ai_usage = ai_usage[0]['total_ai_credits_used'] if ai_usage else 0
+    
+    return {
+        "total_users": total_users,
+        "total_products": total_products,
+        "total_stores": total_stores,
+        "total_orders": total_orders,
+        "total_ai_credits_used": total_ai_usage
+    }
+
+# ============================================================================
+# PUBLIC API
+# ============================================================================
+
+@api_router.get("/v1/feeds/{user_id}/chatgpt", response_model=ChatGPTFeed)
+async def get_chatgpt_feed(user_id: str, database: Any = Depends(get_db)):
+    """Get ChatGPT commerce feed for user (public)"""
+    products = await database.products.find(
+        {"user_id": user_id, "status": "published"},
+        {"_id": 0}
+    ).to_list(100)
+    
+    chatgpt_products = []
+    
+    for p in products:
+        store = await database.micro_stores.find_one(
+            {"product_id": p['id']},
+            {"_id": 0}
+        )
+        
+        purchase_url = f"https://yourapp.com/p/{store['slug']}" if store else ""
+        
+        chatgpt_products.append(ChatGPTProduct(
+            id=p['id'],
+            name=p['title'],
+            description=p.get('short_description', p['description'])[:200],
+            price=p['price'],
+            currency=p['currency'],
+            image_url=p['images'][0] if p['images'] else None,
+            purchase_url=purchase_url
+        ))
+    
+    return ChatGPTFeed(
+        products=chatgpt_products,
+        metadata={"user_id": user_id, "generated_at": datetime.now(timezone.utc).isoformat()}
+    )
+
+# ============================================================================
+# HEALTH CHECK
+# ============================================================================
+
+@api_router.get("/health")
+async def health_check():
+    """Health check endpoint"""
+    return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
+
+# Include router
+app.include_router(api_router)
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+@app.on_event("startup")
+async def startup_event():
+    """Initialize database with default data"""
+    logger.info("Starting AI Commerce SaaS Platform...")
+    
+    # Create indexes
+    await db.users.create_index("email", unique=True)
+    await db.users.create_index("api_key")
+    await db.products.create_index([("user_id", 1), ("status", 1)])
+    await db.micro_stores.create_index("slug", unique=True)
+    await db.micro_stores.create_index("product_id")
+    
+    # Create default subscription plans
+    existing_plans = await db.subscription_plans.count_documents({})
+    if existing_plans == 0:
+        default_plans = [
+            {
+                "id": "free",
+                "name": "Free",
+                "price": 0,
+                "currency": "USD",
+                "interval": "month",
+                "features": {
+                    "ai_credits": 100,
+                    "products": 10,
+                    "micro_stores": 2,
+                    "api_calls": 1000,
+                    "team_members": 1
+                },
+                "active": True,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            },
+            {
+                "id": "starter",
+                "name": "Starter",
+                "price": 29,
+                "currency": "USD",
+                "interval": "month",
+                "features": {
+                    "ai_credits": 1000,
+                    "products": 50,
+                    "micro_stores": 10,
+                    "api_calls": 10000,
+                    "team_members": 2
+                },
+                "active": True,
+                "created_at": datetime.now(timezone.utc).isoformat()
+            }
+        ]
+        await db.subscription_plans.insert_many(default_plans)
+        logger.info("Created default subscription plans")
+    
+    logger.info("AI Commerce SaaS Platform ready!")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    client.close()
