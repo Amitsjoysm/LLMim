@@ -49,6 +49,25 @@ function App() {
               <Stores />
             </ProtectedRoute>
           } />
+          <Route path="/pricing" element={<Pricing />} />
+          <Route path="/settings" element={
+            <ProtectedRoute>
+              <Settings />
+            </ProtectedRoute>
+          } />
+          <Route path="/orders" element={
+            <ProtectedRoute>
+              <Orders />
+            </ProtectedRoute>
+          } />
+          <Route path="/admin" element={
+            <ProtectedRoute>
+              <AdminDashboard />
+            </ProtectedRoute>
+          } />
+          
+          {/* Public Store Route */}
+          <Route path="/store/:slug" element={<PublicStore />} />
           
           {/* Catch all */}
           <Route path="*" element={<Navigate to="/" replace />} />
