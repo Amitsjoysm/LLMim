@@ -903,6 +903,483 @@ async def get_admin_plans(
     return {"plans": plans}
 
 # ============================================================================
+# SUBSCRIPTION MANAGEMENT (CANCEL, UPGRADE)
+# ============================================================================
+
+@api_router.post("/subscriptions/cancel")
+async def cancel_subscription(
+    user: User = Depends(get_user_dep()),
+    database: Any = Depends(get_db)
+):
+    """Cancel current subscription"""
+    if not user.subscription_id:
+        raise HTTPException(status_code=400, detail="No active subscription")
+    
+    payment_service = PaymentService(database)
+    
+    try:
+        # Cancel on Stripe (most subscriptions will be on Stripe)
+        subscription = stripe.Subscription.delete(user.subscription_id)
+        
+        # Update user
+        await database.users.update_one(
+            {"id": user.id},
+            {
+                "$set": {
+                    "subscription_status": "cancelled",
+                    "updated_at": datetime.now(timezone.utc).isoformat()
+                }
+            }
+        )
+        
+        return {"message": "Subscription cancelled successfully", "subscription": subscription}
+    
+    except Exception as e:
+        logger.error(f"Subscription cancellation failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@api_router.post("/subscriptions/upgrade")
+async def upgrade_subscription(
+    new_plan_id: str,
+    success_url: str,
+    cancel_url: str = "",
+    user: User = Depends(get_user_dep()),
+    database: Any = Depends(get_db)
+):
+    """Upgrade/change subscription plan"""
+    # Get new plan
+    new_plan = await database.subscription_plans.find_one({"id": new_plan_id})
+    if not new_plan:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    
+    payment_service = PaymentService(database)
+    
+    try:
+        if user.subscription_id:
+            # Modify existing subscription
+            subscription = stripe.Subscription.modify(
+                user.subscription_id,
+                items=[{
+                    'id': user.subscription_id,
+                    'price': new_plan.get('stripe_price_id'),
+                }],
+                proration_behavior='create_prorations'
+            )
+            
+            # Update user tier
+            await database.users.update_one(
+                {"id": user.id},
+                {
+                    "$set": {
+                        "subscription_tier": new_plan_id,
+                        "updated_at": datetime.now(timezone.utc).isoformat()
+                    }
+                }
+            )
+            
+            return {"message": "Subscription upgraded", "subscription": subscription}
+        else:
+            # Create new subscription
+            result = await payment_service.create_stripe_subscription(
+                user_id=user.id,
+                customer_email=user.email,
+                price_id=new_plan.get('stripe_price_id'),
+                success_url=success_url,
+                cancel_url=cancel_url or success_url
+            )
+            return result
+    
+    except Exception as e:
+        logger.error(f"Subscription upgrade failed: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+# ============================================================================
+# BULK PRODUCT IMPORT
+# ============================================================================
+
+@api_router.post("/products/bulk-import")
+async def bulk_import_products(
+    file: UploadFile = File(...),
+    user: User = Depends(get_user_dep()),
+    database: Any = Depends(get_db)
+):
+    """Bulk import products from CSV/Excel"""
+    import pandas as pd
+    from io import BytesIO
+    
+    # Check file type
+    if not file.filename.endswith(('.csv', '.xlsx', '.xls')):
+        raise HTTPException(status_code=400, detail="File must be CSV or Excel")
+    
+    try:
+        content = await file.read()
+        
+        # Read file
+        if file.filename.endswith('.csv'):
+            df = pd.read_csv(BytesIO(content))
+        else:
+            df = pd.read_excel(BytesIO(content))
+        
+        # Validate required columns
+        required_columns = ['title', 'price']
+        missing_columns = [col for col in required_columns if col not in df.columns]
+        if missing_columns:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Missing required columns: {', '.join(missing_columns)}"
+            )
+        
+        product_service = ProductService(database, ai_engine)
+        imported_products = []
+        errors = []
+        
+        for idx, row in df.iterrows():
+            try:
+                product_data = {
+                    "title": str(row.get('title', '')),
+                    "description": str(row.get('description', '')),
+                    "price": float(row.get('price', 0)),
+                    "currency": str(row.get('currency', 'USD')),
+                    "type": str(row.get('type', 'physical')),
+                    "images": [str(row.get('image_url', ''))] if pd.notna(row.get('image_url')) else [],
+                    "status": "draft"
+                }
+                
+                # Create product
+                product = await product_service.create_product_manual(user.id, product_data)
+                imported_products.append(product)
+                
+            except Exception as e:
+                errors.append({"row": idx + 2, "error": str(e)})
+        
+        return {
+            "imported": len(imported_products),
+            "errors": len(errors),
+            "products": imported_products,
+            "error_details": errors[:10]  # Return first 10 errors
+        }
+    
+    except Exception as e:
+        logger.error(f"Bulk import failed: {e}")
+        raise HTTPException(status_code=500, detail=f"Import failed: {str(e)}")
+
+# ============================================================================
+# DIGITAL PRODUCT DELIVERY
+# ============================================================================
+
+@api_router.get("/orders/{order_id}/download")
+async def download_digital_product(
+    order_id: str,
+    database: Any = Depends(get_db)
+):
+    """Download digital product after purchase"""
+    from fastapi.responses import FileResponse
+    
+    # Get order
+    order = await database.orders.find_one({"id": order_id})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify payment completed
+    if order.get('status') != 'completed':
+        raise HTTPException(status_code=403, detail="Order not completed")
+    
+    # Get product
+    product = await database.products.find_one({"id": order.get('product_id')})
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    # Check if digital product
+    if product.get('type') != 'digital':
+        raise HTTPException(status_code=400, detail="Not a digital product")
+    
+    # Get file path
+    file_path = product.get('digital_file_path')
+    if not file_path or not os.path.exists(file_path):
+        raise HTTPException(status_code=404, detail="Digital file not found")
+    
+    # Track download
+    await database.orders.update_one(
+        {"id": order_id},
+        {"$inc": {"download_count": 1}}
+    )
+    
+    return FileResponse(
+        path=file_path,
+        filename=os.path.basename(file_path),
+        media_type='application/octet-stream'
+    )
+
+# ============================================================================
+# COD WORKFLOW
+# ============================================================================
+
+@api_router.post("/orders/cod")
+async def create_cod_order(
+    product_id: str,
+    customer_email: str,
+    customer_name: str,
+    customer_phone: str,
+    shipping_address: dict,
+    database: Any = Depends(get_db)
+):
+    """Create Cash on Delivery order"""
+    import uuid
+    
+    # Get product
+    product = await database.products.find_one({"id": product_id})
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    # Create COD order
+    order_id = str(uuid.uuid4())
+    order_doc = {
+        "id": order_id,
+        "user_id": product.get('user_id'),
+        "product_id": product_id,
+        "customer_email": customer_email,
+        "customer_name": customer_name,
+        "customer_phone": customer_phone,
+        "shipping_address": shipping_address,
+        "amount": product.get('price', 0),
+        "currency": product.get('currency', 'USD'),
+        "status": "pending_cod",
+        "payment_provider": "cod",
+        "payment_method": "cash_on_delivery",
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    
+    await database.orders.insert_one(order_doc)
+    
+    # TODO: Send email notification to seller and customer
+    from services.email_service import email_service
+    await email_service.send_email(
+        to_email=customer_email,
+        subject=f"Order Confirmation - COD #{order_id[:8]}",
+        html_content=f"""
+        <h2>Order Confirmed (Cash on Delivery)</h2>
+        <p>Thank you for your order!</p>
+        <p><strong>Order ID:</strong> {order_id}</p>
+        <p><strong>Product:</strong> {product.get('title')}</p>
+        <p><strong>Amount to pay on delivery:</strong> {product.get('currency')} {product.get('price')}</p>
+        <p>You will receive the product at your address and pay in cash upon delivery.</p>
+        """
+    )
+    
+    return {
+        "order_id": order_id,
+        "status": "pending_cod",
+        "message": "COD order created successfully. You will pay when the product is delivered."
+    }
+
+@api_router.put("/orders/{order_id}/cod-status")
+async def update_cod_status(
+    order_id: str,
+    status: str,
+    user: User = Depends(get_user_dep()),
+    database: Any = Depends(get_db)
+):
+    """Update COD order status (seller only)"""
+    # Get order
+    order = await database.orders.find_one({"id": order_id})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify seller
+    if order.get('user_id') != user.id and user.role not in ["admin", "superadmin"]:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    # Valid COD statuses
+    valid_statuses = ["pending_cod", "shipped", "delivered", "completed", "cancelled"]
+    if status not in valid_statuses:
+        raise HTTPException(status_code=400, detail=f"Invalid status. Must be one of: {valid_statuses}")
+    
+    await database.orders.update_one(
+        {"id": order_id},
+        {"$set": {"status": status, "updated_at": datetime.now(timezone.utc).isoformat()}}
+    )
+    
+    return {"message": f"Order status updated to {status}"}
+
+# ============================================================================
+# MULTI-CURRENCY CONVERSION
+# ============================================================================
+
+@api_router.get("/currency/convert")
+async def convert_currency(
+    amount: float,
+    from_currency: str = "USD",
+    to_currency: str = "EUR"
+):
+    """Convert currency amount"""
+    # Simple conversion rates (in production, use live API like exchangerate-api.com)
+    conversion_rates = {
+        "USD": {"EUR": 0.92, "GBP": 0.79, "INR": 83.12, "AUD": 1.52, "CAD": 1.36},
+        "EUR": {"USD": 1.09, "GBP": 0.86, "INR": 90.45, "AUD": 1.65, "CAD": 1.48},
+        "GBP": {"USD": 1.27, "EUR": 1.16, "INR": 105.43, "AUD": 1.93, "CAD": 1.72},
+        "INR": {"USD": 0.012, "EUR": 0.011, "GBP": 0.0095, "AUD": 0.018, "CAD": 0.016},
+    }
+    
+    from_currency = from_currency.upper()
+    to_currency = to_currency.upper()
+    
+    if from_currency == to_currency:
+        return {"amount": amount, "from": from_currency, "to": to_currency, "converted": amount}
+    
+    if from_currency not in conversion_rates or to_currency not in conversion_rates.get(from_currency, {}):
+        # Default to approximate rate
+        rate = 1.0
+    else:
+        rate = conversion_rates[from_currency][to_currency]
+    
+    converted_amount = round(amount * rate, 2)
+    
+    return {
+        "amount": amount,
+        "from": from_currency,
+        "to": to_currency,
+        "rate": rate,
+        "converted": converted_amount
+    }
+
+# ============================================================================
+# EMBED WIDGET GENERATOR
+# ============================================================================
+
+@api_router.get("/embed/widget/{product_id}")
+async def get_embed_widget(
+    product_id: str,
+    theme: str = "light",
+    database: Any = Depends(get_db)
+):
+    """Generate embed code for product widget"""
+    # Get product
+    product = await database.products.find_one({"id": product_id})
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    
+    # Get micro store if exists
+    store = await database.micro_stores.find_one({"product_id": product_id})
+    
+    widget_html = f"""
+    <div id="ai-commerce-widget-{product_id}" class="ai-commerce-widget" data-theme="{theme}">
+        <div class="widget-content">
+            <img src="{product.get('images', [''])[0]}" alt="{product.get('title')}" />
+            <h3>{product.get('title')}</h3>
+            <p>{product.get('short_description', '')[:100]}</p>
+            <div class="price">{product.get('currency')} {product.get('price')}</div>
+            <a href="{f'/p/{store["slug"]}' if store else '#'}" class="buy-button">Buy Now</a>
+        </div>
+    </div>
+    <style>
+        .ai-commerce-widget {{
+            font-family: Arial, sans-serif;
+            max-width: 300px;
+            border: 1px solid #e5e7eb;
+            border-radius: 8px;
+            padding: 16px;
+            background: {('#fff' if theme == 'light' else '#1f2937')};
+            color: {('#000' if theme == 'light' else '#fff')};
+        }}
+        .ai-commerce-widget img {{
+            width: 100%;
+            border-radius: 4px;
+            margin-bottom: 12px;
+        }}
+        .ai-commerce-widget h3 {{
+            margin: 0 0 8px 0;
+            font-size: 18px;
+        }}
+        .ai-commerce-widget .price {{
+            font-size: 24px;
+            font-weight: bold;
+            margin: 12px 0;
+        }}
+        .ai-commerce-widget .buy-button {{
+            display: block;
+            text-align: center;
+            background: #667eea;
+            color: white;
+            padding: 12px;
+            border-radius: 4px;
+            text-decoration: none;
+            font-weight: bold;
+        }}
+    </style>
+    """
+    
+    embed_code = f'<iframe src="/api/embed/render/{product_id}?theme={theme}" width="320" height="500" frameborder="0"></iframe>'
+    
+    script_code = f"""
+    <script>
+        (function() {{
+            var script = document.createElement('script');
+            script.src = 'https://yourapp.com/widget.js';
+            script.setAttribute('data-product-id', '{product_id}');
+            script.setAttribute('data-theme', '{theme}');
+            document.body.appendChild(script);
+        }})();
+    </script>
+    """
+    
+    return {
+        "widget_html": widget_html,
+        "embed_code": embed_code,
+        "script_code": script_code,
+        "product_id": product_id
+    }
+
+# ============================================================================
+# PUBLIC API WITH API KEY AUTH
+# ============================================================================
+
+@api_router.get("/v1/products")
+async def api_list_products(
+    api_key: str = Header(..., alias="X-API-Key"),
+    limit: int = 100,
+    database: Any = Depends(get_db)
+):
+    """List products via API key authentication"""
+    # Verify API key
+    user = await verify_api_key(api_key, database)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    
+    # Get products
+    products = await database.products.find(
+        {"user_id": user['id']},
+        {"_id": 0}
+    ).limit(limit).to_list(limit)
+    
+    return {"products": products, "count": len(products)}
+
+@api_router.post("/v1/products")
+async def api_create_product(
+    product_data: ProductCreate,
+    api_key: str = Header(..., alias="X-API-Key"),
+    database: Any = Depends(get_db)
+):
+    """Create product via API key authentication"""
+    # Verify API key
+    user = await verify_api_key(api_key, database)
+    if not user:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    
+    # Create product
+    product_service = ProductService(database, ai_engine)
+    
+    if product_data.input_mode == "manual":
+        product = await product_service.create_product_manual(user['id'], product_data.dict())
+    elif product_data.input_mode == "url":
+        product = await product_service.create_product_from_url(user['id'], product_data.url)
+    elif product_data.input_mode == "idea":
+        product = await product_service.create_product_from_idea(user['id'], product_data.idea)
+    else:
+        raise HTTPException(status_code=400, detail=f"Unsupported input mode: {product_data.input_mode}")
+    
+    return product
+
+# ============================================================================
 # HEALTH CHECK
 # ============================================================================
 
