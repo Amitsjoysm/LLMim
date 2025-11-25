@@ -50,7 +50,7 @@ class RateLimiter:
         now = datetime.now()
         
         if key not in self._store:
-            self._store = []
+            self._store[key] = []
         
         self._store[key].append((now, 1))
     
