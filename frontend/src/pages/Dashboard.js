@@ -70,12 +70,28 @@ const Dashboard = () => {
             Micro Stores
           </button>
           <button
+            onClick={() => navigate('/orders')}
+            className="w-full flex items-center gap-3 px-4 py-3 rounded-lg hover:bg-gray-50 transition"
+            data-testid="nav-orders-btn"
+          >
+            <ShoppingCart className="w-5 h-5" />
+            Orders
+          </button>
+          <button
             onClick={() => navigate('/pricing')}
             className="w-full flex items-center gap-3 px-4 py-3 rounded-lg hover:bg-gray-50 transition"
             data-testid="nav-pricing-btn"
           >
             <CreditCard className="w-5 h-5" />
             Subscription
+          </button>
+          <button
+            onClick={() => navigate('/settings')}
+            className="w-full flex items-center gap-3 px-4 py-3 rounded-lg hover:bg-gray-50 transition"
+            data-testid="nav-settings-btn"
+          >
+            <Key className="w-5 h-5" />
+            Settings
           </button>
           {isAdmin && (
             <button
