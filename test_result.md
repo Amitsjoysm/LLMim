@@ -243,76 +243,160 @@ backend:
         comment: "Public endpoint /api/v1/feeds/{user_id}/chatgpt implemented"
 
   - task: "Payment integration (Stripe + Razorpay)"
-    implemented: false
+    implemented: true
     working: "NA"
-    file: ""
+    file: "/app/backend/services/payment_service.py, /app/backend/server.py"
     stuck_count: 0
     priority: "high"
-    needs_retesting: false
+    needs_retesting: true
     status_history:
       - working: "NA"
         agent: "main"
-        comment: "Stripe and Razorpay SDKs in requirements.txt but integration not implemented yet"
+        comment: "Complete payment integration with Stripe checkout, Razorpay orders, webhook handlers with email notifications. Awaiting Stripe/Razorpay API keys from user for testing."
 
   - task: "Subscription billing with webhooks"
-    implemented: false
+    implemented: true
     working: "NA"
-    file: ""
+    file: "/app/backend/services/payment_service.py, /app/backend/server.py"
     stuck_count: 0
     priority: "high"
-    needs_retesting: false
+    needs_retesting: true
     status_history:
       - working: "NA"
         agent: "main"
-        comment: "Webhook endpoints not implemented yet"
+        comment: "Subscription management complete: subscribe, cancel, upgrade/downgrade endpoints. Webhook handlers for both Stripe and Razorpay with email notifications."
 
   - task: "File upload handling (images, PDFs)"
-    implemented: false
+    implemented: true
     working: "NA"
-    file: ""
+    file: "/app/backend/services/file_service.py, /app/backend/server.py"
     stuck_count: 0
     priority: "high"
-    needs_retesting: false
+    needs_retesting: true
     status_history:
       - working: "NA"
         agent: "main"
-        comment: "Upload directory configured but file handling endpoints not implemented"
+        comment: "Complete file upload service with POST /api/upload/image and POST /api/upload/pdf endpoints. Supports 10MB images, 20MB PDFs with validation."
 
   - task: "Google Cloud Vision integration"
-    implemented: false
+    implemented: true
     working: "NA"
-    file: ""
-    stuck_count: 0
-    priority: "medium"
-    needs_retesting: false
-    status_history:
-      - working: "NA"
-        agent: "main"
-        comment: "Library installed but not integrated"
-
-  - task: "Rate limiting per subscription tier"
-    implemented: false
-    working: "NA"
-    file: ""
+    file: "/app/backend/services/file_service.py, /app/backend/google-credentials.json"
     stuck_count: 0
     priority: "high"
-    needs_retesting: false
+    needs_retesting: true
     status_history:
       - working: "NA"
         agent: "main"
-        comment: "Not implemented - critical for production scalability"
+        comment: "Google Cloud Vision ACTIVE with credentials configured. Image analysis, OCR, object detection, color extraction all implemented."
+
+  - task: "Rate limiting per subscription tier"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/middleware/rate_limiter.py, /app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Rate limiting fully implemented with per-tier limits (free: 20/min, starter: 60/min, growth: 120/min, pro: 300/min, enterprise: 1000/min). Redis-ready architecture."
+
+  - task: "Email notification service"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/services/email_service.py, /app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Complete email service with 4 provider support (console, SMTP, SendGrid, AWS SES). Templates: welcome, order confirmation, subscription confirmation, credits granted."
+
+  - task: "COD workflow"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "COD workflow complete: POST /api/orders/cod (create), PUT /api/orders/{id}/cod-status (update). Statuses: pending_cod, shipped, delivered, completed, cancelled."
+
+  - task: "Digital product delivery"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Digital product delivery implemented: GET /api/orders/{order_id}/download. Verifies payment, tracks downloads, serves files."
+
+  - task: "Bulk product import"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "medium"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Bulk import complete: POST /api/products/bulk-import. Supports CSV and Excel with error reporting per row."
+
+  - task: "Multi-currency conversion"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "medium"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Multi-currency API: GET /api/currency/convert. Supports USD, EUR, GBP, INR, AUD, CAD with conversion rates."
+
+  - task: "Embed widget generator"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "medium"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Embed widget generator complete: GET /api/embed/widget/{product_id}. Returns HTML, iframe, and script code with light/dark theme support."
+
+  - task: "Public API with API key auth"
+    implemented: true
+    working: "NA"
+    file: "/app/backend/server.py"
+    stuck_count: 0
+    priority: "high"
+    needs_retesting: true
+    status_history:
+      - working: "NA"
+        agent: "main"
+        comment: "Public API complete: GET /api/v1/products, POST /api/v1/products, GET /api/v1/feeds/{user_id}/chatgpt. API key authentication via X-API-Key header."
 
   - task: "Caching layer (Redis-ready)"
-    implemented: false
+    implemented: true
     working: "NA"
-    file: ""
+    file: "/app/backend/ai_engine.py, /app/backend/middleware/rate_limiter.py"
     stuck_count: 0
     priority: "medium"
     needs_retesting: false
     status_history:
       - working: "NA"
         agent: "main"
-        comment: "In-memory caching in AI engine, but no Redis integration"
+        comment: "In-memory caching implemented in AI engine and rate limiter. Architecture is Redis-ready for production scaling."
 
   - task: "Database indexing for performance"
     implemented: true
