@@ -367,10 +367,15 @@ class PaymentService:
     
     async def _handle_subscription_created(self, subscription: Dict, provider: str):
         """Handle subscription creation"""
+        from services.email_service import email_service
+        
         metadata = subscription.get('metadata', {}) if provider == 'stripe' else subscription.get('notes', {})
         user_id = metadata.get('user_id')
         
         if user_id:
+            # Get user
+            user = await self.db.users.find_one({"id": user_id})
+            
             await self.db.users.update_one(
                 {"id": user_id},
                 {
@@ -382,6 +387,22 @@ class PaymentService:
                 }
             )
             logger.info(f"Subscription activated for user {user_id}")
+            
+            # Send subscription confirmation email
+            try:
+                if user:
+                    # Get plan details (simplified)
+                    amount = subscription.get('plan', {}).get('amount', 0) / 100 if provider == 'stripe' else subscription.get('amount', 0) / 100
+                    currency = subscription.get('plan', {}).get('currency', 'USD').upper() if provider == 'stripe' else subscription.get('currency', 'USD').upper()
+                    
+                    await email_service.send_subscription_confirmation(
+                        user_email=user.get('email'),
+                        plan_name=subscription.get('plan', {}).get('nickname', 'Premium') if provider == 'stripe' else 'Premium',
+                        amount=amount,
+                        currency=currency
+                    )
+            except Exception as e:
+                logger.warning(f"Subscription confirmation email failed: {e}")
     
     async def _handle_subscription_updated(self, subscription: Dict, provider: str):
         """Handle subscription update"""
