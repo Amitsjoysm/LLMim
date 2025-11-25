@@ -38,6 +38,11 @@ function App() {
               <ProductWizard />
             </ProtectedRoute>
           } />
+          <Route path="/stores" element={
+            <ProtectedRoute>
+              <Stores />
+            </ProtectedRoute>
+          } />
           
           {/* Catch all */}
           <Route path="*" element={<Navigate to="/" replace />} />
