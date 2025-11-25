@@ -42,7 +42,7 @@ async def health_check_detailed(database=Depends(get_db)):
         }
     
     # Check environment variables
-    required_env = ['MONGO_URL', 'DB_NAME', 'SECRET_KEY']
+    required_env = ['MONGO_URL', 'DB_NAME', 'JWT_SECRET_KEY']
     missing_env = [var for var in required_env if not os.environ.get(var)]
     
     if missing_env:
