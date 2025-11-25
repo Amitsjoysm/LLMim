@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../contexts/AuthContext';
 import { Button } from '../components/ui/button';
 import axios from 'axios';
-import { Sparkles, Plus, Package, Store, TrendingUp, CreditCard, Menu, LogOut, Settings, BarChart3 } from 'lucide-react';
+import { Sparkles, Plus, Package, Store, TrendingUp, CreditCard, Menu, LogOut, Settings, BarChart3, ShoppingCart, Key } from 'lucide-react';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
