@@ -1413,11 +1413,12 @@ async def api_create_product(
 
 @api_router.get("/health")
 async def health_check():
-    """Health check endpoint"""
+    """Basic health check endpoint"""
     return {"status": "healthy", "timestamp": datetime.now(timezone.utc).isoformat()}
 
-# Include router
+# Include routers
 app.include_router(api_router)
+app.include_router(monitoring_router)
 
 # CORS
 app.add_middleware(
