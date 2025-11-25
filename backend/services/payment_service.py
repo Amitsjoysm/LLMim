@@ -304,9 +304,14 @@ class PaymentService:
     
     async def _handle_stripe_payment_success(self, session: Dict):
         """Handle successful Stripe payment"""
+        from services.email_service import email_service
+        
         metadata = session.get('metadata', {})
         user_id = metadata.get('user_id')
         product_id = metadata.get('product_id')
+        
+        # Get product details
+        product = await self.db.products.find_one({"id": product_id})
         
         # Create order record
         order_doc = {
@@ -324,6 +329,19 @@ class PaymentService:
         
         await self.db.orders.insert_one(order_doc)
         logger.info(f"Order created for Stripe payment: {session['id']}")
+        
+        # Send order confirmation email
+        try:
+            if session.get('customer_email') and product:
+                await email_service.send_order_confirmation(
+                    customer_email=session.get('customer_email'),
+                    order_id=str(session['id']),
+                    product_name=product.get('title', 'Product'),
+                    amount=session['amount_total'] / 100,
+                    currency=session['currency'].upper()
+                )
+        except Exception as e:
+            logger.warning(f"Order confirmation email failed: {e}")
     
     async def _handle_razorpay_payment_success(self, payment: Dict):
         """Handle successful Razorpay payment"""
